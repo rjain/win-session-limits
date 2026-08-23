@@ -59,8 +59,8 @@ C:\ProgramData\SessionLimits\
 ## Install
 
 ```powershell
-git clone https://github.com/rjain/session-limits.git
-cd session-limits
+git clone https://github.com/rjain/win-session-limits.git
+cd win-session-limits
 .\Install.cmd          # self-elevates; add -SyncLogonHours for the LSA curfew backstop
 ```
 
