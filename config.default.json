@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "timeZoneId": "",
+  "dayResetHour": 4,
+  "idleThresholdMinutes": 2,
+  "warnMinutes": [ 15, 5, 1 ],
+  "exemptAdministrators": true,
+  "exemptSids": [],
+  "users": {}
+}

@@ -1,0 +1,10 @@
+# Never commit live policy or the usage ledger - those belong to the machine,
+# not the repo, and they contain real account names.
+config.json
+state.json
+*.log
+public/
+
+# Local scratch
+*.bak
+*.tmp

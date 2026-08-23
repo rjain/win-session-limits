@@ -1,0 +1,154 @@
+#Requires -Version 5.1
+<#
+    Enforce.ps1 - the brain. Runs as SYSTEM from Task Scheduler every 1 minute.
+
+    Design notes:
+      * Fails OPEN on config/identification errors (never lock anyone out by accident)
+        and CLOSED on clock tampering (no free allowance for winding the clock back).
+      * Never touches administrators, and never touches a user it cannot positively
+        identify by SID.
+      * Warnings are courtesy only. They are dispatched to a per-user task that runs in
+        the user's own session; if the user kills it, the logoff below still happens.
+#>
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+Import-Module (Join-Path $PSScriptRoot 'SessionLimits.Core.psm1') -Force
+
+try {
+    $paths = Get-SLPaths
+
+    try { $cfg = Get-SLConfig } catch {
+        Write-SLLog "Config unreadable, enforcement skipped this tick: $($_.Exception.Message)" 'ERROR'
+        exit 0   # fail open
+    }
+
+    $resetHour = 4; if ($cfg.ContainsKey('dayResetHour')) { $resetHour = [int]$cfg.dayResetHour }
+    $idleLimit = 5; if ($cfg.ContainsKey('idleThresholdMinutes')) { $idleLimit = [int]$cfg.idleThresholdMinutes }
+    $warnMarks = @(15, 5, 1); if ($cfg.ContainsKey('warnMinutes')) { $warnMarks = @($cfg.warnMinutes | ForEach-Object { [int]$_ }) }
+    $warnMarks = $warnMarks | Sort-Object -Descending
+    $finalMark = ($warnMarks | Measure-Object -Minimum).Minimum
+
+    $tzId = ''; if ($cfg.ContainsKey('timeZoneId')) { $tzId = [string]$cfg.timeZoneId }
+    $t    = Get-SLNow -TimeZoneId $tzId
+    $now  = $t.Local        # policy evaluation: curfew, day boundary
+    $utc  = $t.Utc          # trust anchor: tamper detection, reset rate limit
+    if (-not $t.Pinned) { Write-SLLog 'timeZoneId not pinned - a standard user could shift local time by changing the system timezone' 'WARN' }
+
+    $day       = Get-SLLogicalDay -DayResetHour $resetHour -Now $now
+    $state     = Get-SLState
+    $adminSids = @()
+    if (-not $cfg.ContainsKey('exemptAdministrators') -or $cfg.exemptAdministrators) { $adminSids = Get-SLAdminSids }
+    $exempt    = @(); if ($cfg.ContainsKey('exemptSids')) { $exempt = @($cfg.exemptSids) }
+
+    foreach ($s in (Get-SLSessions)) {
+        if ($s.State -ne 'Active') { continue }
+
+        $name = $s.UserName
+        if (-not $cfg.users.ContainsKey($name)) { continue }
+        $u = $cfg.users[$name]
+        if ($u.ContainsKey('enabled') -and -not $u.enabled) { continue }
+
+        # Positive identification or nothing.
+        $sid = Resolve-SLSid $name
+        if (-not $sid) { Write-SLLog "Cannot resolve SID for '$name', skipping" 'WARN'; continue }
+        if ($exempt -contains $sid)    { continue }
+        if ($adminSids -contains $sid) { continue }
+
+        # Temporary admin override (holiday, sick day).
+        if ($u.ContainsKey('suspendUntil') -and $u.suspendUntil) {
+            try { if ($now -lt [datetime]::Parse($u.suspendUntil)) { continue } } catch { }
+        }
+
+        if (-not $state.ContainsKey($name)) {
+            $state[$name] = @{ day = ''; usedMinutes = 0; warned = @(); bonusMinutes = 0; lastSeenUtc = ''; lastResetUtc = '' }
+        }
+        $st = $state[$name]
+        foreach ($k in @('lastSeenUtc','lastResetUtc')) { if (-not $st.ContainsKey($k)) { $st[$k] = '' } }
+
+        # Backward jump -> freeze the ledger. UTC cannot be moved without
+        # SeSystemtimePrivilege, which standard users do not hold.
+        $tampered = $false
+        if ($st.lastSeenUtc) {
+            try {
+                $seen = [datetime]::Parse($st.lastSeenUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                if ($utc -lt $seen.AddMinutes(-5)) { $tampered = $true }
+            } catch { }
+        }
+        if ($tampered) { Write-SLLog "Clock moved backwards for '$name'; holding today's ledger" 'WARN' }
+
+        # Forward jump -> a changed day key is NOT sufficient to mint a fresh quota.
+        # Require that roughly a real day of UTC has actually elapsed since the last reset.
+        if ($st.day -ne $day.Key -and -not $tampered) {
+            $mayReset = $true; $elapsedH = $null
+            if ($st.lastResetUtc) {
+                try {
+                    $lastReset = [datetime]::Parse($st.lastResetUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                    $elapsedH  = ($utc - $lastReset).TotalHours
+                    $mayReset  = ($elapsedH -ge 20)
+                } catch { }
+            }
+            if ($mayReset) {
+                $st.day = $day.Key; $st.usedMinutes = 0; $st.warned = @(); $st.bonusMinutes = 0
+                $st.lastResetUtc = $utc.ToString('o')
+            } else {
+                # Keep burning the previous day's balance - the stricter outcome.
+                Write-SLLog ("Day rollover for '{0}' refused: only {1:N1}h real time since last reset" -f $name, $elapsedH) 'WARN'
+            }
+        }
+        $st.lastSeenUtc = $utc.ToString('o')
+
+        # --- curfew ---
+        $window = ''
+        if ($u.ContainsKey('curfew') -and $u.curfew.ContainsKey($day.Dow)) { $window = [string]$u.curfew[$day.Dow] }
+        $curfewLeft = Get-SLCurfewRemaining -Window $window -Now $now
+
+        # --- quota (idle time does not count) ---
+        $quotaToday = 0
+        if ($u.ContainsKey('dailyMinutes') -and $u.dailyMinutes.ContainsKey($day.Dow)) { $quotaToday = [int]$u.dailyMinutes[$day.Dow] }
+        $isIdle = ($s.IdleMinutes -ge $idleLimit)
+        if (-not $isIdle -and -not $tampered) { $st.usedMinutes = [int]$st.usedMinutes + 1 }
+
+        $bonus     = 0; if ($st.ContainsKey('bonusMinutes')) { $bonus = [int]$st.bonusMinutes }
+        $quotaLeft = ($quotaToday + $bonus) - [int]$st.usedMinutes
+        $remaining = [Math]::Min($quotaLeft, $curfewLeft)
+        $reason    = 'quota'; if ($curfewLeft -lt $quotaLeft) { $reason = 'curfew' }
+
+        # Publish balance for the user's own on-demand check.
+        Write-SLJson -Path (Join-Path $paths.PublicDir "$name.status.json") -Data @{
+            user = $name; usedMinutes = [int]$st.usedMinutes; quotaMinutes = ($quotaToday + $bonus)
+            quotaRemaining = $quotaLeft; curfewWindow = $window
+            curfewRemaining = $(if ($curfewLeft -eq [int]::MaxValue) { -1 } else { $curfewLeft })
+            remainingMinutes = $(if ($remaining -eq [int]::MaxValue) { -1 } else { $remaining })
+            idle = $isIdle; updated = $now.ToString('o')
+        }
+
+        if ($remaining -le 0) {
+            Write-SLLog "Logging off '$name' (session $($s.SessionId)) - $reason exhausted, used $($st.usedMinutes)/$($quotaToday + $bonus)"
+            try { & logoff.exe $s.SessionId 2>$null } catch { Write-SLLog "logoff failed for '$name': $($_.Exception.Message)" 'ERROR' }
+            continue
+        }
+
+        # Fire the warning band we've crossed, collapsing any we skipped.
+        $due = @($warnMarks | Where-Object { $_ -ge $remaining -and @($st.warned) -notcontains $_ })
+        if ($due.Count -gt 0) {
+            $st.warned = @($st.warned) + $due
+            $isFinal   = ($remaining -le $finalMark)
+            Write-SLJson -Path (Join-Path $paths.PublicDir "$name.notify.json") -Data @{
+                minutes = $remaining; reason = $reason; final = $isFinal; stamp = $now.ToString('o')
+            }
+            Write-SLLog "Warning '$name': $remaining min left ($reason, final=$isFinal)"
+            # Task B runs in the user's session - session 0 has no audio or desktop.
+            try { & schtasks.exe /run /tn "SessionLimits\Notify-$name" 2>$null | Out-Null } catch { }
+            # Belt-and-braces: msg.exe reaches the session even if the task is dead.
+            try { & msg.exe $name /TIME:60 "SessionLimits: $remaining minute(s) left. Save your work." 2>$null | Out-Null } catch { }
+        }
+
+        $state[$name] = $st
+    }
+
+    Set-SLState $state
+} catch {
+    Write-SLLog "Unhandled: $($_.Exception.Message)" 'ERROR'
+}
+exit 0

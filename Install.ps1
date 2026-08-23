@@ -1,0 +1,256 @@
+#Requires -Version 5.1
+<#
+    Install.ps1 - run ONCE from an elevated PowerShell.
+
+        .\Install.ps1                     install / upgrade
+        .\Install.ps1 -SyncLogonHours     also write curfew into `net user /times`
+        .\Install.ps1 -Uninstall          remove tasks and program files (keeps data)
+
+    Everything privileged happens here: ACLs and task registration. The enforcement
+    scripts themselves assume this has already run.
+#>
+[CmdletBinding()]
+param([switch]$Uninstall, [switch]$SyncLogonHours)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$InstallDir = 'C:\Program Files\SessionLimits'
+$DataDir    = 'C:\ProgramData\SessionLimits'
+$PublicDir  = Join-Path $DataDir 'public'
+$Src        = $PSScriptRoot
+
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run this from an elevated PowerShell (Run as administrator).'
+}
+
+function Remove-SLTasks {
+    foreach ($t in (& schtasks.exe /query /fo csv /nh 2>$null)) {
+        if ($t -match '"(\\SessionLimits\\[^"]+)"') {
+            & schtasks.exe /delete /tn $Matches[1] /f 2>$null | Out-Null
+            Write-Host "  removed task $($Matches[1])" -ForegroundColor DarkGray
+        }
+    }
+}
+
+if ($Uninstall) {
+    Write-Host "`nUninstalling SessionLimits..." -ForegroundColor Cyan
+    Remove-SLTasks
+    if (Test-Path $InstallDir) { Remove-Item $InstallDir -Recurse -Force }
+    Write-Host "  removed $InstallDir" -ForegroundColor DarkGray
+    Write-Host "`nData left in place at $DataDir (config, ledger, log)." -ForegroundColor Yellow
+    Write-Host "Logon hours, if you synced them, are still set. Clear with:" -ForegroundColor Yellow
+    Write-Host '  net user <name> /times:all' -ForegroundColor Gray
+    return
+}
+
+Write-Host "`nInstalling SessionLimits..." -ForegroundColor Cyan
+
+# --- 1. files -------------------------------------------------------------
+foreach ($d in @($InstallDir, $DataDir, $PublicDir)) {
+    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
+foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd')) {
+    Copy-Item (Join-Path $Src $f) -Destination $InstallDir -Force
+}
+Write-Host "  code -> $InstallDir" -ForegroundColor DarkGray
+
+$cfgPath = Join-Path $DataDir 'config.json'
+if (-not (Test-Path $cfgPath)) {
+    Copy-Item (Join-Path $Src 'config.default.json') -Destination $cfgPath -Force
+    Write-Host "  seeded $cfgPath" -ForegroundColor DarkGray
+} else {
+    Write-Host "  kept existing $cfgPath" -ForegroundColor DarkGray
+}
+
+# Pin the timezone. Users hold SeTimeZonePrivilege by default, so evaluating curfew
+# against the *system* timezone would let a standard user shift local time at will.
+$cfgObj = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$sysTz  = [System.TimeZoneInfo]::Local.Id
+if (-not ($cfgObj.PSObject.Properties.Name -contains 'timeZoneId') -or -not $cfgObj.timeZoneId) {
+    $cfgObj | Add-Member -NotePropertyName timeZoneId -NotePropertyValue $sysTz -Force
+    ($cfgObj | ConvertTo-Json -Depth 10) | Set-Content $cfgPath -Encoding UTF8
+    Write-Host "  pinned timeZoneId -> $sysTz" -ForegroundColor DarkGray
+} elseif ($cfgObj.timeZoneId -ne $sysTz) {
+    Write-Host "  NOTE: config pins '$($cfgObj.timeZoneId)' but system is '$sysTz'" -ForegroundColor Yellow
+    Write-Host "        Policy follows the pinned zone. Edit config.json if you actually moved." -ForegroundColor Yellow
+} else {
+    Write-Host "  timeZoneId pinned to $($cfgObj.timeZoneId)" -ForegroundColor DarkGray
+}
+
+# --- 2. ACLs --------------------------------------------------------------
+# Well-known SIDs, not names: group names are renameable and localized.
+#   S-1-5-18 SYSTEM | S-1-5-32-544 Administrators | S-1-5-32-545 Users | S-1-5-11 Authenticated Users
+& icacls.exe $DataDir /inheritance:d 2>&1 | Out-Null
+& icacls.exe $DataDir /remove:g '*S-1-5-32-545' '*S-1-5-11' 2>&1 | Out-Null
+& icacls.exe $DataDir /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
+# public/ is the one readable window: status + warning payloads, no policy.
+& icacls.exe $PublicDir /grant '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null
+Write-Host '  ACLs set (users cannot read config or ledger; public/ readable)' -ForegroundColor DarkGray
+
+# --- 3. tasks -------------------------------------------------------------
+Remove-SLTasks
+
+$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+# Task A - the enforcement brain.
+# NOT schtasks.exe: its /tr value mangles embedded quotes, so "C:\Program Files\..."
+# splits on the space and the task silently fails to register.
+$enfArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\Enforce.ps1`""
+
+# Registered from explicit XML, not the New-ScheduledTaskTrigger cmdlet, because
+# -RepetitionDuration ([TimeSpan]::MaxValue) serializes to P99999999DT23H59M59S,
+# which the scheduler rejects. An OMITTED <Duration> is the documented way to say
+# "repeat forever", and the cmdlet gives no way to express that.
+$enfXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>SessionLimits enforcement tick: accounting, warnings, logoff.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <StartBoundary>2020-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$ps</Command>
+      <Arguments>$([System.Security.SecurityElement]::Escape($enfArgs))</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+try {
+    Register-ScheduledTask -TaskName 'Enforce' -TaskPath '\SessionLimits\' -Xml $enfXml -Force -ErrorAction Stop | Out-Null
+    Write-Host '  task SessionLimits\Enforce (SYSTEM, every 1 min)' -ForegroundColor DarkGray
+} catch {
+    Write-Host "  ERROR: could not create Enforce task: $($_.Exception.Message)" -ForegroundColor Red
+}
+
+$cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$notifyArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\Notify.ps1`""
+foreach ($name in $cfg.users.PSObject.Properties.Name) {
+    # The notifier must run INSIDE the user's session: session 0 has no audio endpoint
+    # and no desktop, so a SYSTEM task can neither play a sound nor draw the overlay.
+    #
+    # Register-ScheduledTask with LogonType Interactive binds the task to that user
+    # without needing their password. `schtasks /ru <user> /it` often prompts for one,
+    # which fails in a non-interactive install - so that is the fallback, not the default.
+    $ok = $false
+    try {
+        $act  = New-ScheduledTaskAction -Execute $ps -Argument $notifyArgs
+        $prin = New-ScheduledTaskPrincipal -UserId $name -LogonType Interactive
+        $set  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName "Notify-$name" -TaskPath '\SessionLimits\' `
+            -Action $act -Principal $prin -Settings $set -Force -ErrorAction Stop | Out-Null
+        $ok = $true
+        Write-Host "  task SessionLimits\Notify-$name (as $name, interactive)" -ForegroundColor DarkGray
+    } catch {
+        Write-Host "  Register-ScheduledTask failed for ${name}: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        Write-Host '  falling back to schtasks...' -ForegroundColor DarkYellow
+        & schtasks.exe /create /tn "SessionLimits\Notify-$name" /tr "`"$ps`" $notifyArgs" `
+            /sc ONCE /st 00:00 /sd 01/01/2020 /ru $name /it /f 2>&1 | Out-Null
+        $ok = ($LASTEXITCODE -eq 0)
+        if ($ok) { Write-Host "  task SessionLimits\Notify-$name (schtasks fallback)" -ForegroundColor DarkGray }
+    }
+    if (-not $ok) {
+        Write-Host "  WARNING: no Notify task for $name." -ForegroundColor Yellow
+        Write-Host '           Warnings degrade to msg.exe only - no sound, no overlay.' -ForegroundColor Yellow
+    }
+}
+
+# --- 4. optional logon-hours backstop -------------------------------------
+if ($SyncLogonHours) {
+    $map = @{ Mon='M'; Tue='T'; Wed='W'; Thu='Th'; Fri='F'; Sat='Sa'; Sun='Su' }
+    foreach ($name in $cfg.users.PSObject.Properties.Name) {
+        $parts = @()
+        foreach ($d in @('Mon','Tue','Wed','Thu','Fri','Sat','Sun')) {
+            $w = $cfg.users.$name.curfew.$d
+            if ($w -match '^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$') {
+                # Logon hours are hour-granular. Widen (floor start, ceil end) so this
+                # backstop never blocks something the real policy allows.
+                $sh = [int]$Matches[1]
+                $eh = [int]$Matches[3]; if ([int]$Matches[4] -gt 0) { $eh++ }
+                if ($eh -ge 24) { $eh = 24 }
+                $parts += "$($map[$d]),$('{0:00}' -f $sh):00-$('{0:00}' -f $eh):00"
+            }
+        }
+        if ($parts.Count) {
+            & net.exe user $name "/times:$($parts -join ';')" | Out-Null
+            Write-Host "  logon hours for $name -> $($parts -join ';')" -ForegroundColor DarkGray
+        }
+    }
+}
+
+# --- 5. verify, rather than assume ---------------------------------------
+Write-Host "`nVerifying registered tasks:" -ForegroundColor Cyan
+$reg = @(Get-ScheduledTask -TaskPath '\SessionLimits\' -ErrorAction SilentlyContinue)
+if ($reg.Count -eq 0) {
+    Write-Host '  NONE FOUND - enforcement will NOT run.' -ForegroundColor Red
+} else {
+    foreach ($t in $reg) {
+        # Not all trigger types expose Repetition, and StrictMode makes a missing
+        # property terminating - so probe before reading.
+        $rep = 'on-demand'
+        try {
+            $iv = @($t.Triggers | ForEach-Object {
+                if (($_.PSObject.Properties.Name -contains 'Repetition') -and $_.Repetition) { $_.Repetition.Interval }
+            } | Where-Object { $_ })
+            if ($iv.Count) { $rep = ($iv -join ',') }
+        } catch { $rep = '?' }
+
+        $who = 'n/a'
+        try { if ($t.Principal) { $who = $t.Principal.UserId } } catch { }
+
+        Write-Host ("  {0,-16} state={1,-10} as={2,-12} repeat={3}" -f `
+            $t.TaskName, $t.State, $who, $rep) -ForegroundColor Gray
+    }
+}
+if (-not ($reg | Where-Object { $_.TaskName -eq 'Enforce' })) {
+    Write-Host "`n  *** Enforce task missing - nothing will be counted or enforced. ***" -ForegroundColor Red
+    Write-Host '  Fix this before relying on SessionLimits.' -ForegroundColor Red
+}
+
+Write-Host "`nInstalled.`n" -ForegroundColor Green
+Write-Host 'To manage limits, just run:' -ForegroundColor Cyan
+Write-Host "  `"$InstallDir\sl.cmd`"" -ForegroundColor Gray
+Write-Host '  (self-elevates, loads the module, shows status - no flags needed)' -ForegroundColor DarkGray
+Write-Host "`nRecommended first step - observe before enforcing:" -ForegroundColor Cyan
+Write-Host '  Disable-SLUser -User rahul     # accounting keeps running, nobody gets logged off' -ForegroundColor Gray
+Write-Host "`nLog:" -ForegroundColor Cyan
+Write-Host "  Get-Content '$DataDir\sessionlimits.log' -Tail 20" -ForegroundColor Gray
+Write-Host ''
