@@ -84,6 +84,18 @@ Re-run `Install.cmd` after `Add-SLUser` so the new user's `Notify` task is regis
 
 ## Usage
 
+Install creates a **"SessionLimits Admin" desktop shortcut** — it opens an elevated PowerShell, loads the module, prints the status table, and leaves you at a working prompt. That is the easiest way in.
+
+Otherwise, `sl` works from any shell (elevated or not) and handles elevation, execution policy and module loading for you:
+
+```powershell
+sl                                          # interactive console
+sl Get-SLStatus                             # single command
+sl Grant-SLBonus -User alex -Minutes 30     # with arguments
+```
+
+And because the module is published to a `PSModulePath` location, any **elevated** prompt can just call the commands directly — PowerShell auto-loads them — provided execution policy is not `Restricted`.
+
 `sl-help` prints everything. `sl-menu` is the interactive version. `Get-Help <command> -Full` for detail.
 
 ```powershell

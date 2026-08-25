@@ -44,6 +44,11 @@ if ($Uninstall) {
     $ModDir = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\SessionLimits'
     if (Test-Path $ModDir) { Remove-Item $ModDir -Recurse -Force; Write-Host "  removed $ModDir" -ForegroundColor DarkGray }
 
+    foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'))) {
+        $lnk = Join-Path $d 'SessionLimits Admin.lnk'
+        if (Test-Path $lnk) { Remove-Item $lnk -Force; Write-Host "  removed $lnk" -ForegroundColor DarkGray }
+    }
+
     $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     if ($mp -like "*$InstallDir*") {
         $clean = ($mp -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $InstallDir.TrimEnd('\') }) -join ';'
@@ -62,7 +67,7 @@ Write-Host "`nInstalling SessionLimits..." -ForegroundColor Cyan
 foreach ($d in @($InstallDir, $DataDir, $PublicDir)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
-foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd')) {
+foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd','New-SLShortcut.ps1')) {
     Copy-Item (Join-Path $Src $f) -Destination $InstallDir -Force
 }
 Write-Host "  code -> $InstallDir" -ForegroundColor DarkGray
@@ -288,6 +293,13 @@ if ($effective -in @('Restricted','AllSigned')) {
     Write-Host '  Get-SLStatus' -ForegroundColor Gray
     Write-Host '  Grant-SLBonus -User <name> -Minutes 30' -ForegroundColor Gray
     Write-Host '  sl-help' -ForegroundColor Gray
+}
+
+# Desktop shortcut: elevated console, status shown, prompt left open.
+try {
+    & (Join-Path $InstallDir 'New-SLShortcut.ps1') -InstallDir $InstallDir
+} catch {
+    Write-Host "  could not create desktop shortcut: $($_.Exception.Message)" -ForegroundColor Yellow
 }
 
 Write-Host "`nOr from any shell, elevated or not:" -ForegroundColor Cyan
