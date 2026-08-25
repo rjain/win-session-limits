@@ -125,7 +125,11 @@ try {
 
         if ($remaining -le 0) {
             Write-SLLog "Logging off '$name' (session $($s.SessionId)) - $reason exhausted, used $($st.usedMinutes)/$($quotaToday + $bonus)"
-            try { & logoff.exe $s.SessionId 2>$null } catch { Write-SLLog "logoff failed for '$name': $($_.Exception.Message)" 'ERROR' }
+            # Fire-and-forget. A logoff that stalls on an app refusing to close would
+            # otherwise wedge this tick, and MultipleInstancesPolicy=IgnoreNew would
+            # then skip every following tick until the execution limit killed it.
+            try { Start-Process -FilePath 'logoff.exe' -ArgumentList @("$($s.SessionId)") -WindowStyle Hidden -ErrorAction Stop }
+            catch { Write-SLLog "logoff failed for '$name': $($_.Exception.Message)" 'ERROR' }
             continue
         }
 
@@ -138,10 +142,13 @@ try {
                 minutes = $remaining; reason = $reason; final = $isFinal; stamp = $now.ToString('o')
             }
             Write-SLLog "Warning '$name': $remaining min left ($reason, final=$isFinal)"
+            # Both dispatched fire-and-forget: a warning must never be able to stall
+            # enforcement. msg.exe in particular can sit waiting on the target session.
+            #
             # Task B runs in the user's session - session 0 has no audio or desktop.
-            try { & schtasks.exe /run /tn "SessionLimits\Notify-$name" 2>$null | Out-Null } catch { }
+            try { Start-Process -FilePath 'schtasks.exe' -ArgumentList @('/run','/tn',"SessionLimits\Notify-$name") -WindowStyle Hidden -ErrorAction SilentlyContinue } catch { }
             # Belt-and-braces: msg.exe reaches the session even if the task is dead.
-            try { & msg.exe $name /TIME:60 "SessionLimits: $remaining minute(s) left. Save your work." 2>$null | Out-Null } catch { }
+            try { Start-Process -FilePath 'msg.exe' -ArgumentList @($name,'/TIME:30',"SessionLimits: $remaining minute(s) left. Save your work.") -WindowStyle Hidden -ErrorAction SilentlyContinue } catch { }
         }
 
         $state[$name] = $st
