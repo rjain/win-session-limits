@@ -1,14 +1,42 @@
 @echo off
-REM sl.cmd - open an admin console with SessionLimits loaded.
-REM Self-elevates and bypasses execution policy. Installed to C:\Program Files\SessionLimits.
-setlocal
+REM sl.cmd - single entry point. Self-elevates, bypasses execution policy, and
+REM loads the module for you. Installed to C:\Program Files\SessionLimits (on PATH).
+REM
+REM   sl                                        interactive console, shows status
+REM   sl Get-SLStatus                           run one command
+REM   sl Grant-SLBonus -User rahul -Minutes 30   ...with arguments
+REM
+REM The --keep sentinel is added when this script re-launches itself elevated, so a
+REM one-shot command opened in a NEW window keeps that window open long enough to
+REM read the output. Running from an already-elevated prompt writes to the current
+REM console and returns normally.
+setlocal EnableDelayedExpansion
+
+set "SLDIR=%~dp0"
+set "SLMOD=%SLDIR%SessionLimits.Admin.psm1"
 
 net session >nul 2>&1
 if %errorlevel%==0 goto :elevated
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+if "%~1"=="" (
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+) else (
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '--keep %*' -Verb RunAs"
+)
 exit /b
 
 :elevated
-powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -Command ^
- "Import-Module 'C:\Program Files\SessionLimits\SessionLimits.Admin.psm1' -Force; Get-SLStatus; Write-Host '  Get-SLStatus | Grant-SLBonus | Set-SLQuota | Set-SLCurfew | Suspend-SLUser | Enable-SLUser | Disable-SLUser | sl-menu' -ForegroundColor DarkGray; Write-Host ''"
+set "KEEP="
+set "ARGS=%*"
+if /i "%~1"=="--keep" (
+  set "KEEP=-NoExit"
+  set "ARGS=!ARGS:*--keep =!"
+  rem bare sentinel leaves ARGS untouched (no trailing space to match) - treat as no args
+  if /i "!ARGS!"=="--keep" set "ARGS="
+)
+
+if "!ARGS!"=="" (
+  powershell -NoProfile -ExecutionPolicy Bypass -NoExit -Command "Import-Module '%SLMOD%' -Force; Get-SLStatus; Write-Host '  sl-help for the command list' -ForegroundColor DarkGray; Write-Host ''"
+) else (
+  powershell -NoProfile -ExecutionPolicy Bypass !KEEP! -Command "Import-Module '%SLMOD%' -Force; !ARGS!"
+)

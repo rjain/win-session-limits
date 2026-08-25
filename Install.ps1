@@ -40,6 +40,16 @@ if ($Uninstall) {
     Remove-SLTasks
     if (Test-Path $InstallDir) { Remove-Item $InstallDir -Recurse -Force }
     Write-Host "  removed $InstallDir" -ForegroundColor DarkGray
+
+    $ModDir = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\SessionLimits'
+    if (Test-Path $ModDir) { Remove-Item $ModDir -Recurse -Force; Write-Host "  removed $ModDir" -ForegroundColor DarkGray }
+
+    $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if ($mp -like "*$InstallDir*") {
+        $clean = ($mp -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $InstallDir.TrimEnd('\') }) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $clean, 'Machine')
+        Write-Host '  removed from PATH' -ForegroundColor DarkGray
+    }
     Write-Host "`nData left in place at $DataDir (config, ledger, log)." -ForegroundColor Yellow
     Write-Host "Logon hours, if you synced them, are still set. Clear with:" -ForegroundColor Yellow
     Write-Host '  net user <name> /times:all' -ForegroundColor Gray
@@ -52,10 +62,29 @@ Write-Host "`nInstalling SessionLimits..." -ForegroundColor Cyan
 foreach ($d in @($InstallDir, $DataDir, $PublicDir)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
-foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd')) {
+foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd')) {
     Copy-Item (Join-Path $Src $f) -Destination $InstallDir -Force
 }
 Write-Host "  code -> $InstallDir" -ForegroundColor DarkGray
+
+# Also publish to a PSModulePath location so PowerShell AUTO-LOADS the module on
+# first use of any exported command - no Import-Module, no wrapper. This only
+# works if execution policy permits script modules; checked at the end.
+$ModDir = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\SessionLimits'
+if (-not (Test-Path $ModDir)) { New-Item -ItemType Directory -Path $ModDir -Force | Out-Null }
+foreach ($f in @('SessionLimits.psd1','SessionLimits.Admin.psm1','SessionLimits.Core.psm1')) {
+    Copy-Item (Join-Path $Src $f) -Destination $ModDir -Force
+}
+Write-Host "  module -> $ModDir (auto-load)" -ForegroundColor DarkGray
+
+# Put sl.cmd on PATH so `sl <command>` works from any shell, including cmd.exe.
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+if ($machinePath -notlike "*$InstallDir*") {
+    [Environment]::SetEnvironmentVariable('Path', ($machinePath.TrimEnd(';') + ';' + $InstallDir), 'Machine')
+    Write-Host "  PATH += $InstallDir  (new shells only)" -ForegroundColor DarkGray
+} else {
+    Write-Host '  PATH already contains the install dir' -ForegroundColor DarkGray
+}
 
 $cfgPath = Join-Path $DataDir 'config.json'
 if (-not (Test-Path $cfgPath)) {
@@ -246,9 +275,25 @@ if (-not ($reg | Where-Object { $_.TaskName -eq 'Enforce' })) {
 }
 
 Write-Host "`nInstalled.`n" -ForegroundColor Green
-Write-Host 'To manage limits, just run:' -ForegroundColor Cyan
-Write-Host "  `"$InstallDir\sl.cmd`"" -ForegroundColor Gray
-Write-Host '  (self-elevates, loads the module, shows status - no flags needed)' -ForegroundColor DarkGray
+
+# Auto-loading only works if script modules are allowed to run at all.
+$effective = Get-ExecutionPolicy
+if ($effective -in @('Restricted','AllSigned')) {
+    Write-Host "Execution policy is '$effective', which blocks module auto-loading." -ForegroundColor Yellow
+    Write-Host 'Commands will only work through sl.cmd until you run (once):' -ForegroundColor Yellow
+    Write-Host '  Set-ExecutionPolicy -Scope LocalMachine -ExecutionPolicy RemoteSigned' -ForegroundColor Gray
+    Write-Host '  (allows local scripts, still blocks unsigned ones from the internet)' -ForegroundColor DarkGray
+} else {
+    Write-Host "Execution policy is '$effective' - commands auto-load. In any ELEVATED prompt:" -ForegroundColor Cyan
+    Write-Host '  Get-SLStatus' -ForegroundColor Gray
+    Write-Host '  Grant-SLBonus -User <name> -Minutes 30' -ForegroundColor Gray
+    Write-Host '  sl-help' -ForegroundColor Gray
+}
+
+Write-Host "`nOr from any shell, elevated or not:" -ForegroundColor Cyan
+Write-Host '  sl                 interactive console' -ForegroundColor Gray
+Write-Host '  sl Get-SLStatus    run one command' -ForegroundColor Gray
+Write-Host '  (open a NEW shell first - PATH was just updated)' -ForegroundColor DarkGray
 Write-Host "`nRecommended first step - observe before enforcing:" -ForegroundColor Cyan
 Write-Host '  Disable-SLUser -User rahul     # accounting keeps running, nobody gets logged off' -ForegroundColor Gray
 Write-Host "`nLog:" -ForegroundColor Cyan

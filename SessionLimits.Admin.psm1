@@ -169,11 +169,16 @@ function Set-SLCurfew {
         Quota only, no time-of-day restriction.
     .EXAMPLE
         Set-SLCurfew -User rahul -Day Fri,Sat -Window 08:00-22:00
+    .PARAMETER SkipLogonHours
+        Do not re-sync Windows logon hours. By default, if the user already has
+        logon-hour restrictions, they are rewritten to match the new curfew so the
+        two layers cannot drift apart.
     #>
     [CmdletBinding()] param(
         [Parameter(Mandatory)][string]$User,
         [Parameter(Mandatory)][string[]]$Day,
-        [Parameter(Mandatory)][string]$Window
+        [Parameter(Mandatory)][string]$Window,
+        [switch]$SkipLogonHours
     )
     Assert-SLElevated
     if ($Window -ne '24h' -and $Window -notmatch '^\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}$') {
@@ -183,6 +188,77 @@ function Set-SLCurfew {
     foreach ($d in (Expand-SLDays $Day)) { $u.curfew[$d] = $Window }
     Set-SLConfig $cfg
     Write-Host "$User -> curfew $Window on $((Expand-SLDays $Day) -join ', ')" -ForegroundColor Green
+
+    # Keep the LSA backstop in step. Without this the two layers drift, and stale
+    # logon hours end up STRICTER than the policy - blocking sign-ins that the
+    # configured curfew actually permits.
+    if (-not $SkipLogonHours -and (Test-SLLogonHoursRestricted $User)) {
+        Sync-SLLogonHours -User $User
+    }
+}
+
+function Test-SLLogonHoursRestricted {
+    param([string]$User)
+    $line = (& net.exe user $User 2>$null) | Select-String -Pattern 'Logon hours allowed'
+    if (-not $line) { return $false }
+    return ($line.Line -notmatch '\bAll\b')
+}
+
+function Sync-SLLogonHours {
+    <#
+    .SYNOPSIS
+        Write the configured curfew into Windows logon hours (net user /times).
+    .DESCRIPTION
+        A second, independent layer: logon hours are enforced by LSA, so Windows
+        refuses the sign-in outright rather than letting the user in for up to a
+        minute before the next enforcement tick evicts them. It also keeps working
+        if the scheduled task is broken or disabled.
+
+        Logon hours are hour-granular, so windows are widened outward (start floored,
+        end ceilinged) - the backstop must never block something the real policy
+        allows. The script still enforces the exact minute via sign-out.
+
+        Set-SLCurfew calls this automatically for users who already have logon hours
+        restricted, so the two layers cannot drift apart.
+    .PARAMETER User
+        Managed account name.
+    .PARAMETER Clear
+        Remove all logon-hour restrictions instead (net user /times:all).
+    .EXAMPLE
+        Sync-SLLogonHours -User rahul
+    .EXAMPLE
+        Sync-SLLogonHours -User rahul -Clear
+    #>
+    [CmdletBinding()] param(
+        [Parameter(Mandatory)][string]$User,
+        [switch]$Clear
+    )
+    Assert-SLElevated
+    if ($Clear) {
+        & net.exe user $User /times:all | Out-Null
+        Write-Host "Logon-hour restrictions cleared for $User." -ForegroundColor Yellow
+        return
+    }
+    $cfg = Get-SLConfig; $u = Get-SLUserNode $cfg $User
+    $map = @{ Mon='M'; Tue='T'; Wed='W'; Thu='Th'; Fri='F'; Sat='Sa'; Sun='Su' }
+    $parts = @()
+    foreach ($d in $script:AllDays) {
+        $w = ''
+        if ($u.curfew.ContainsKey($d)) { $w = [string]$u.curfew[$d] }
+        if ($w -match '^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$') {
+            $sh = [int]$Matches[1]
+            $eh = [int]$Matches[3]; if ([int]$Matches[4] -gt 0) { $eh++ }
+            if ($eh -ge 24) { $eh = 24 }   # a window ending after 23:00 opens to midnight
+            $parts += "$($map[$d]),$('{0:00}' -f $sh):00-$('{0:00}' -f $eh):00"
+        }
+    }
+    if ($parts.Count) {
+        & net.exe user $User "/times:$($parts -join ';')" | Out-Null
+        Write-Host "Logon hours -> $($parts -join ';')" -ForegroundColor DarkGray
+    } else {
+        & net.exe user $User /times:all | Out-Null
+        Write-Host "No curfew configured; logon hours cleared for $User." -ForegroundColor DarkGray
+    }
 }
 
 function Grant-SLBonus {
@@ -515,4 +591,4 @@ function Show-SLMenu {
 
 Export-ModuleMember -Function Add-SLUser, Set-SLQuota, Set-SLCurfew, Grant-SLBonus, Reset-SLToday,
     Suspend-SLUser, Resume-SLUser, Enable-SLUser, Disable-SLUser, Get-SLStatus, Show-SLMenu,
-    Set-SLIdleThreshold, Get-SLHelp, Test-SLElevated -Alias sl-menu, sl-help
+    Set-SLIdleThreshold, Get-SLHelp, Sync-SLLogonHours, Test-SLElevated -Alias sl-menu, sl-help
