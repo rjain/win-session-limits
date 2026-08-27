@@ -153,6 +153,25 @@ $enfXml = @"
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </TimeTrigger>
+    <!-- A lone TimeTrigger with a start boundary years in the past is not reliably
+         re-armed after a restart: enforcement has twice stopped at a reboot and
+         never resumed. Boot and logon triggers restart the 1-minute repetition
+         unconditionally. MultipleInstancesPolicy=IgnoreNew keeps them from piling up. -->
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT30S</Delay>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </BootTrigger>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
