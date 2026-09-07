@@ -32,11 +32,33 @@ if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
     throw 'Run this from an elevated PowerShell (Run as administrator).'
 }
 
+# PowerShell 5.1 wraps a native command's stderr in ErrorRecords, which under
+# $ErrorActionPreference='Stop' are TERMINATING. Any console tool that writes a warning
+# to stderr would abort the install. Run them with the preference relaxed instead.
+function Invoke-SLNative {
+    param([Parameter(Mandatory)][string]$File, [Parameter(ValueFromRemainingArguments)][string[]]$Arguments)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $File @Arguments 2>&1 | Out-Null; return $LASTEXITCODE }
+    catch { return -1 }
+    finally { $ErrorActionPreference = $prev }
+}
+
+# Uses the ScheduledTasks cmdlets, NOT schtasks.exe. Redirecting a native command's
+# stderr in PowerShell 5.1 wraps each line in an ErrorRecord, which under
+# $ErrorActionPreference='Stop' terminates the whole script - so a failed delete of an
+# already-missing task used to abort the install midway, after tasks were removed but
+# before they were recreated.
 function Remove-SLTasks {
-    foreach ($t in (& schtasks.exe /query /fo csv /nh 2>$null)) {
-        if ($t -match '"(\\SessionLimits\\[^"]+)"') {
-            & schtasks.exe /delete /tn $Matches[1] /f 2>$null | Out-Null
-            Write-Host "  removed task $($Matches[1])" -ForegroundColor DarkGray
+    $existing = @(Get-ScheduledTask -TaskPath '\SessionLimits\*' -ErrorAction SilentlyContinue)
+    if (-not $existing) { $existing = @(Get-ScheduledTask -TaskPath '\SessionLimits\' -ErrorAction SilentlyContinue) }
+    foreach ($t in $existing) {
+        try {
+            Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction Stop
+            Write-Host "  removed task $($t.TaskPath)$($t.TaskName)" -ForegroundColor DarkGray
+        } catch {
+            # Best-effort cleanup: a task that cannot be removed must not stop the install.
+            Write-Host "  could not remove $($t.TaskName): $($_.Exception.Message)" -ForegroundColor DarkYellow
         }
     }
 }
@@ -123,14 +145,14 @@ if (-not ($cfgObj.PSObject.Properties.Name -contains 'timeZoneId') -or -not $cfg
 # --- 2. ACLs --------------------------------------------------------------
 # Well-known SIDs, not names: group names are renameable and localized.
 #   S-1-5-18 SYSTEM | S-1-5-32-544 Administrators | S-1-5-32-545 Users | S-1-5-11 Authenticated Users
-& icacls.exe $DataDir /inheritance:d 2>&1 | Out-Null
-& icacls.exe $DataDir /remove:g '*S-1-5-32-545' '*S-1-5-11' 2>&1 | Out-Null
-& icacls.exe $DataDir /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
+Invoke-SLNative icacls.exe $DataDir /inheritance:d | Out-Null
+Invoke-SLNative icacls.exe $DataDir /remove:g '*S-1-5-32-545' '*S-1-5-11' | Out-Null
+Invoke-SLNative icacls.exe $DataDir /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 # public/ is the one readable window: status + warning payloads, no policy.
-& icacls.exe $PublicDir /grant '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null
+Invoke-SLNative icacls.exe $PublicDir /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 # bin/ must be read+execute for standard users: Notify.ps1 and MyTime.ps1 run AS the
 # restricted user. Read+execute only - no write - matching what Program Files gave.
-& icacls.exe $InstallDir /grant '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null
+Invoke-SLNative icacls.exe $InstallDir /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 Write-Host '  ACLs set (config/ledger admin-only; bin+public read-only for users)' -ForegroundColor DarkGray
 
 # --- 3. tasks -------------------------------------------------------------
@@ -244,9 +266,9 @@ foreach ($name in $cfg.users.PSObject.Properties.Name) {
     } catch {
         Write-Host "  Register-ScheduledTask failed for ${name}: $($_.Exception.Message)" -ForegroundColor DarkYellow
         Write-Host '  falling back to schtasks...' -ForegroundColor DarkYellow
-        & schtasks.exe /create /tn "SessionLimits\Notify-$name" /tr "`"$ps`" $notifyArgs" `
-            /sc ONCE /st 00:00 /sd 01/01/2020 /ru $name /it /f 2>&1 | Out-Null
-        $ok = ($LASTEXITCODE -eq 0)
+        $rc = Invoke-SLNative schtasks.exe /create /tn "SessionLimits\Notify-$name" `
+            /tr "`"$ps`" $notifyArgs" /sc ONCE /st 00:00 /sd 01/01/2020 /ru $name /it /f
+        $ok = ($rc -eq 0)
         if ($ok) { Write-Host "  task SessionLimits\Notify-$name (schtasks fallback)" -ForegroundColor DarkGray }
     }
     if (-not $ok) {
@@ -272,7 +294,7 @@ if ($SyncLogonHours) {
             }
         }
         if ($parts.Count) {
-            & net.exe user $name "/times:$($parts -join ';')" | Out-Null
+            Invoke-SLNative net.exe user $name "/times:$($parts -join ';')" | Out-Null
             Write-Host "  logon hours for $name -> $($parts -join ';')" -ForegroundColor DarkGray
         }
     }
