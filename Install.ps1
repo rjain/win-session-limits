@@ -15,8 +15,14 @@ param([switch]$Uninstall, [switch]$SyncLogonHours)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$InstallDir = 'C:\Program Files\SessionLimits'
 $DataDir    = 'C:\ProgramData\SessionLimits'
+# Code lives under ProgramData, NOT Program Files. C:\Program Files\SessionLimits was
+# silently deleted across a reboot three times (2026-08-24, 2026-09-04), taking
+# enforcement down for 43h and 52h respectively. Cause never identified - Defender,
+# Windows Update, pending-rename deletes, and the uninstall path were all ruled out.
+# ProgramData survived every incident intact. ACLs below give this the same
+# standard-user protection Program Files provided (read+execute, no write).
+$InstallDir = Join-Path $DataDir 'bin'
 $PublicDir  = Join-Path $DataDir 'public'
 $Src        = $PSScriptRoot
 
@@ -122,7 +128,10 @@ if (-not ($cfgObj.PSObject.Properties.Name -contains 'timeZoneId') -or -not $cfg
 & icacls.exe $DataDir /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>&1 | Out-Null
 # public/ is the one readable window: status + warning payloads, no policy.
 & icacls.exe $PublicDir /grant '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null
-Write-Host '  ACLs set (users cannot read config or ledger; public/ readable)' -ForegroundColor DarkGray
+# bin/ must be read+execute for standard users: Notify.ps1 and MyTime.ps1 run AS the
+# restricted user. Read+execute only - no write - matching what Program Files gave.
+& icacls.exe $InstallDir /grant '*S-1-5-32-545:(OI)(CI)RX' 2>&1 | Out-Null
+Write-Host '  ACLs set (config/ledger admin-only; bin+public read-only for users)' -ForegroundColor DarkGray
 
 # --- 3. tasks -------------------------------------------------------------
 Remove-SLTasks

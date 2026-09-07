@@ -4,7 +4,7 @@
 
     Every command that writes policy needs an elevated session, because config and
     ledger live in an ACL'd folder under C:\ProgramData\SessionLimits.
-    Easiest entry point: C:\Program Files\SessionLimits\sl.cmd (self-elevates).
+    Easiest entry point: C:\ProgramData\SessionLimits\bin\sl.cmd (self-elevates).
 
     Run `Get-SLHelp` (alias `sl-help`) for a one-screen overview.
 #>
@@ -30,7 +30,7 @@ function Test-SLElevated {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 function Assert-SLElevated {
-    if (-not (Test-SLElevated)) { throw 'This command needs an elevated PowerShell. Run C:\Program Files\SessionLimits\sl.cmd' }
+    if (-not (Test-SLElevated)) { throw 'This command needs an elevated PowerShell. Run C:\ProgramData\SessionLimits\bin\sl.cmd' }
 }
 
 function Expand-SLDays {
@@ -485,6 +485,30 @@ function Get-SLStatus {
         }
     }
     Write-Host "`n  SessionLimits - $($day.Dow) $($day.Key)  (day rolls at $($reset):00, idle threshold $idle min)`n" -ForegroundColor Cyan
+
+    # Liveness. The ledger is rewritten on EVERY tick, so its age is the one reliable
+    # signal that enforcement is actually running. This has died silently three times;
+    # the numbers below are meaningless if the engine is not ticking, so say so loudly
+    # rather than presenting a stale table as if it were current.
+    $paths = Get-SLPaths
+    if (-not (Test-Path $paths.State)) {
+        Write-Host '  *** NOT RUNNING: no ledger file. Enforcement is NOT active. ***' -ForegroundColor Red
+        Write-Host "      Re-run Install.cmd`n" -ForegroundColor Red
+    } else {
+        $ageSec = [int]((Get-Date) - (Get-Item $paths.State).LastWriteTime).TotalSeconds
+        if ($ageSec -gt 150) {
+            $h = [Math]::Floor($ageSec / 3600); $m = [Math]::Floor(($ageSec % 3600) / 60)
+            $ago = $(if ($h -gt 0) { "${h}h ${m}m" } else { "${m}m" })
+            Write-Host "  *** NOT RUNNING: last tick was $ago ago. Figures below are STALE. ***" -ForegroundColor Red
+            if (-not (Test-Path (Join-Path $PSScriptRoot 'Enforce.ps1'))) {
+                Write-Host '      Enforce.ps1 is missing from the install directory.' -ForegroundColor Red
+            }
+            Write-Host "      Re-run Install.cmd`n" -ForegroundColor Red
+        } else {
+            Write-Host "  engine: ticking (last $ageSec s ago)`n" -ForegroundColor DarkGray
+        }
+    }
+
     $rows | Format-Table -AutoSize
 }
 
@@ -541,7 +565,7 @@ function Get-SLHelp {
     Write-Host '      Menu-driven version of the above.' -ForegroundColor $D
 
     Write-Host "`n  WHAT THE USER SEES" -ForegroundColor $H
-    Write-Host '    C:\Program Files\SessionLimits\MyTime.ps1' -ForegroundColor $C
+    Write-Host '    C:\ProgramData\SessionLimits\bin\MyTime.ps1' -ForegroundColor $C
     Write-Host '      Their own balance. Readable by them; cannot change policy.' -ForegroundColor $D
 
     Write-Host "`n  Detail on any command:  Get-Help Set-SLQuota -Full" -ForegroundColor $D

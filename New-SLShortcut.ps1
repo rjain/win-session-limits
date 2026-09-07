@@ -8,7 +8,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = 'C:\Program Files\SessionLimits',
+    [string]$InstallDir = 'C:\ProgramData\SessionLimits\bin',
     [string]$Name       = 'SessionLimits Admin',
     [switch]$AllUsers
 )

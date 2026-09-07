@@ -1,6 +1,6 @@
 @echo off
 REM sl.cmd - single entry point. Self-elevates, bypasses execution policy, and
-REM loads the module for you. Installed to C:\Program Files\SessionLimits (on PATH).
+REM loads the module for you. Installed to C:\ProgramData\SessionLimits\bin (on PATH).
 REM
 REM   sl                                        interactive console, shows status
 REM   sl Get-SLStatus                           run one command

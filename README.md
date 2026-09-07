@@ -44,7 +44,7 @@ Built entirely from in-box tools: `quser` (sessions + idle), `msg.exe` (fallback
 ### Layout
 
 ```
-C:\Program Files\SessionLimits\      code (standard users cannot write)
+C:\ProgramData\SessionLimits\bin\      code (standard users cannot write)
 C:\ProgramData\SessionLimits\
     config.json                      policy      - Users ACE removed
     state.json                       ledger      - Users ACE removed
@@ -69,7 +69,7 @@ cd win-session-limits
 Then add a user and verify:
 
 ```powershell
-& 'C:\Program Files\SessionLimits\sl.cmd'      # elevated console with the module loaded
+& 'C:\ProgramData\SessionLimits\bin\sl.cmd'      # elevated console with the module loaded
 
 Add-SLUser  -User alex -WeekdayMinutes 90 -WeekendMinutes 90
 Set-SLCurfew -User alex -Day All -Window 08:00-20:00
@@ -118,7 +118,7 @@ Reset-SLToday  -User alex
 The restricted user checks their own balance with:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "C:\Program Files\SessionLimits\MyTime.ps1"
+powershell -ExecutionPolicy Bypass -File "C:\ProgramData\SessionLimits\bin\MyTime.ps1"
 ```
 
 Worth putting on their desktop. A limit you can check is a boundary; one you cannot is a computer that randomly signs you out.
