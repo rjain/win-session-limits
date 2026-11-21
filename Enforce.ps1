@@ -61,7 +61,8 @@ try {
         }
 
         if (-not $state.ContainsKey($name)) {
-            $state[$name] = @{ day = ''; usedMinutes = 0; warned = @(); bonusMinutes = 0; lastSeenUtc = ''; lastResetUtc = '' }
+            $state[$name] = @{ day = ''; usedMinutes = 0; warned = @(); bonusMinutes = 0
+                               lastSeenUtc = ''; lastResetUtc = ''; lastCountedMinute = '' }
         }
         $st = $state[$name]
         foreach ($k in @('lastSeenUtc','lastResetUtc')) { if (-not $st.ContainsKey($k)) { $st[$k] = '' } }
@@ -107,7 +108,25 @@ try {
         $quotaToday = 0
         if ($u.ContainsKey('dailyMinutes') -and $u.dailyMinutes.ContainsKey($day.Dow)) { $quotaToday = [int]$u.dailyMinutes[$day.Dow] }
         $isIdle = ($s.IdleMinutes -ge $idleLimit)
-        if (-not $isIdle -and -not $tampered) { $st.usedMinutes = [int]$st.usedMinutes + 1 }
+
+        # Count WALL-CLOCK minutes, not task executions.
+        #
+        # This task can fire several times per minute: each trigger carries its own
+        # PT1M repetition, and a logon trigger with no duration starts an additional
+        # permanent cycle on every logon. MultipleInstancesPolicy=IgnoreNew does NOT
+        # prevent that - a tick lasts about a second, so the firings never overlap,
+        # they are merely redundant. A blind +1 per run burned quota ~5.6x too fast
+        # (83 minutes consumed in 14.9 on 2026-11-21), cutting a 90-minute allowance
+        # to roughly 16 minutes.
+        #
+        # Stamping the UTC minute makes the increment idempotent: however many times
+        # the task runs, a given minute is charged exactly once.
+        if (-not $st.ContainsKey('lastCountedMinute')) { $st['lastCountedMinute'] = '' }
+        $thisMinute = $utc.ToString('yyyyMMddHHmm')
+        if (-not $isIdle -and -not $tampered -and $st.lastCountedMinute -ne $thisMinute) {
+            $st.usedMinutes       = [int]$st.usedMinutes + 1
+            $st.lastCountedMinute = $thisMinute
+        }
 
         $bonus     = 0; if ($st.ContainsKey('bonusMinutes')) { $bonus = [int]$st.bonusMinutes }
         $quotaLeft = ($quotaToday + $bonus) - [int]$st.usedMinutes

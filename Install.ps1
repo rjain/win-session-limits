@@ -185,9 +185,15 @@ $enfXml = @"
       </Repetition>
     </TimeTrigger>
     <!-- A lone TimeTrigger with a start boundary years in the past is not reliably
-         re-armed after a restart: enforcement has twice stopped at a reboot and
-         never resumed. Boot and logon triggers restart the 1-minute repetition
-         unconditionally. MultipleInstancesPolicy=IgnoreNew keeps them from piling up. -->
+         re-armed after a restart: enforcement twice stopped at a reboot and never
+         resumed. A BootTrigger restarts the 1-minute repetition, once per boot.
+
+         There is deliberately NO LogonTrigger. Its repetition has no duration, so
+         every sign-in started another permanent 1-minute cycle; the cycles stacked
+         and the tick ran several times a minute. MultipleInstancesPolicy=IgnoreNew
+         does not help - a tick lasts about a second, so firings never overlap.
+         Enforce.ps1 is now idempotent per wall-clock minute regardless, but there
+         is no reason to invite the redundant runs. -->
     <BootTrigger>
       <Enabled>true</Enabled>
       <Delay>PT30S</Delay>
@@ -196,13 +202,6 @@ $enfXml = @"
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </BootTrigger>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <Repetition>
-        <Interval>PT1M</Interval>
-        <StopAtDurationEnd>false</StopAtDurationEnd>
-      </Repetition>
-    </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
