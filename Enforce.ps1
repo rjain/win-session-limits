@@ -62,7 +62,8 @@ try {
 
         if (-not $state.ContainsKey($name)) {
             $state[$name] = @{ day = ''; usedMinutes = 0; warned = @(); bonusMinutes = 0
-                               lastSeenUtc = ''; lastResetUtc = ''; lastCountedMinute = '' }
+                               lastSeenUtc = ''; lastResetUtc = ''; lastResetDay = ''
+                               lastCountedMinute = '' }
         }
         $st = $state[$name]
         foreach ($k in @('lastSeenUtc','lastResetUtc')) { if (-not $st.ContainsKey($k)) { $st[$k] = '' } }
@@ -78,23 +79,30 @@ try {
         }
         if ($tampered) { Write-SLLog "Clock moved backwards for '$name'; holding today's ledger" 'WARN' }
 
-        # Forward jump -> a changed day key is NOT sufficient to mint a fresh quota.
-        # Require that roughly a real day of UTC has actually elapsed since the last reset.
+        # Reset once per logical day, keyed on the day itself.
+        #
+        # The previous rule - "at least 20h of real UTC since the last reset" - was meant
+        # to stop a forward clock jump minting a fresh quota, but it blocked legitimate
+        # rollovers. If a reset landed late (00:53 on 2026-11-21, because the machine was
+        # off at 04:00), the next 04:00 boundary was only ~3h later and every rollover was
+        # refused for the rest of the day: rahul never received his fresh allowance and
+        # the log filled with hundreds of refusals.
+        #
+        # Forward jumps are already covered elsewhere: changing the clock needs
+        # SeSystemtimePrivilege (administrators only) and the timezone is pinned in
+        # config, so a standard user cannot manufacture a later day. Backward moves are
+        # caught by the $tampered check above.
         if ($st.day -ne $day.Key -and -not $tampered) {
-            $mayReset = $true; $elapsedH = $null
-            if ($st.lastResetUtc) {
-                try {
-                    $lastReset = [datetime]::Parse($st.lastResetUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
-                    $elapsedH  = ($utc - $lastReset).TotalHours
-                    $mayReset  = ($elapsedH -ge 20)
-                } catch { }
-            }
-            if ($mayReset) {
+            if (-not $st.ContainsKey('lastResetDay')) { $st['lastResetDay'] = '' }
+            $lastDay = [string]$st.lastResetDay
+            # Day keys are yyyy-MM-dd, so string ordering is chronological ordering.
+            if ([string]::IsNullOrEmpty($lastDay) -or ($day.Key -gt $lastDay)) {
                 $st.day = $day.Key; $st.usedMinutes = 0; $st.warned = @(); $st.bonusMinutes = 0
                 $st.lastResetUtc = $utc.ToString('o')
+                $st.lastResetDay = $day.Key
+                Write-SLLog "New day for '$name' ($($day.Key)): counter reset to 0"
             } else {
-                # Keep burning the previous day's balance - the stricter outcome.
-                Write-SLLog ("Day rollover for '{0}' refused: only {1:N1}h real time since last reset" -f $name, $elapsedH) 'WARN'
+                Write-SLLog "Day '$($day.Key)' is not later than last reset day '$lastDay' for '$name'; not resetting" 'WARN'
             }
         }
         $st.lastSeenUtc = $utc.ToString('o')
