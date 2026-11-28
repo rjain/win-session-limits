@@ -140,6 +140,90 @@ function Get-SLSessions {
     return $out
 }
 
+# --- scheduled task definition -------------------------------------------
+
+<#
+    The Enforce task's XML, shared by Install.ps1 and Watchdog.ps1 so the two can
+    never drift apart.
+
+    Built as explicit XML rather than via New-ScheduledTaskTrigger because
+    -RepetitionDuration ([TimeSpan]::MaxValue) serializes to P99999999DT23H59M59S,
+    which the scheduler rejects, and the cmdlet offers no way to express an OMITTED
+    <Duration> - the documented way to say "repeat forever".
+
+    A lone TimeTrigger with a start boundary years in the past is not reliably
+    re-armed after a restart, so a BootTrigger restarts the repetition once per boot.
+    There is deliberately NO LogonTrigger: its repetition has no duration, so every
+    sign-in started another permanent cycle, the cycles stacked, and the tick ran
+    several times a minute. MultipleInstancesPolicy=IgnoreNew does not prevent that -
+    a tick lasts about a second, so firings never overlap, only repeat.
+#>
+function Get-SLEnforceTaskXml {
+    param(
+        [Parameter(Mandatory)][string]$InstallDir,
+        [string]$PowerShellPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    )
+    $argLine = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\Enforce.ps1`""
+    $escaped = [System.Security.SecurityElement]::Escape($argLine)
+@"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>SessionLimits enforcement tick: accounting, warnings, logoff.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <StartBoundary>2020-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT30S</Delay>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$PowerShellPath</Command>
+      <Arguments>$escaped</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+}
+
 # --- time -----------------------------------------------------------------
 
 <#
@@ -203,4 +287,4 @@ function Get-SLCurfewRemaining {
 Export-ModuleMember -Function Get-SLPaths, Write-SLLog, ConvertTo-SLHashtable, Read-SLJson,
     Write-SLJson, Get-SLConfig, Set-SLConfig, Get-SLState, Set-SLState, Resolve-SLSid,
     Get-SLAdminSids, ConvertFrom-SLIdle, Get-SLSessions, Get-SLLogicalDay, Get-SLCurfewRemaining,
-    Get-SLNow
+    Get-SLNow, Get-SLEnforceTaskXml

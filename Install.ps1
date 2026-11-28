@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     Install.ps1 - run ONCE from an elevated PowerShell.
 
@@ -110,6 +110,19 @@ foreach ($f in @('SessionLimits.psd1','SessionLimits.Admin.psm1','SessionLimits.
 }
 Write-Host "  module -> $ModDir (auto-load)" -ForegroundColor DarkGray
 
+# The watchdog and a pristine payload live HERE, not under ProgramData or
+# Program Files\SessionLimits, because this directory is the only one that has
+# survived all five deletions (2026-08-24, 09-04, 11-21, 11-27).
+Copy-Item (Join-Path $Src 'Watchdog.ps1') -Destination $ModDir -Force
+$PayloadDir = Join-Path $ModDir 'payload'
+if (-not (Test-Path $PayloadDir)) { New-Item -ItemType Directory -Path $PayloadDir -Force | Out-Null }
+foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1',
+                 'Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd','New-SLShortcut.ps1',
+                 'config.default.json')) {
+    Copy-Item (Join-Path $Src $f) -Destination $PayloadDir -Force
+}
+Write-Host "  watchdog + payload -> $ModDir" -ForegroundColor DarkGray
+
 # Put sl.cmd on PATH so `sl <command>` works from any shell, including cmd.exe.
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if ($machinePath -notlike "*$InstallDir*") {
@@ -153,6 +166,11 @@ Invoke-SLNative icacls.exe $PublicDir /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Nu
 # bin/ must be read+execute for standard users: Notify.ps1 and MyTime.ps1 run AS the
 # restricted user. Read+execute only - no write - matching what Program Files gave.
 Invoke-SLNative icacls.exe $InstallDir /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+# Explicit ACE for the installing administrator. Administrators-group ACEs do nothing
+# for an UNELEVATED admin shell (the group is deny-only in a filtered token), so
+# without this the admin cannot even stat the ledger to check whether enforcement is
+# alive - which silently broke the staleness canary. rahul is unaffected.
+Invoke-SLNative icacls.exe $DataDir /grant "$($env:USERDOMAIN)\$($env:USERNAME):(OI)(CI)F" | Out-Null
 Write-Host '  ACLs set (config/ledger admin-only; bin+public read-only for users)' -ForegroundColor DarkGray
 
 # --- 3. tasks -------------------------------------------------------------
@@ -165,40 +183,42 @@ $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 # splits on the space and the task silently fails to register.
 $enfArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\Enforce.ps1`""
 
-# Registered from explicit XML, not the New-ScheduledTaskTrigger cmdlet, because
-# -RepetitionDuration ([TimeSpan]::MaxValue) serializes to P99999999DT23H59M59S,
-# which the scheduler rejects. An OMITTED <Duration> is the documented way to say
-# "repeat forever", and the cmdlet gives no way to express that.
-$enfXml = @"
+# XML comes from Get-SLEnforceTaskXml in the Core module, shared with Watchdog.ps1,
+# so the installer and the self-repair path can never register different tasks.
+Import-Module (Join-Path $Src 'SessionLimits.Core.psm1') -Force
+$enfXml = Get-SLEnforceTaskXml -InstallDir $InstallDir -PowerShellPath $ps
+try {
+    Register-ScheduledTask -TaskName 'Enforce' -TaskPath '\SessionLimits\' -Xml $enfXml -Force -ErrorAction Stop | Out-Null
+    Write-Host '  task SessionLimits\Enforce (SYSTEM, every 1 min)' -ForegroundColor DarkGray
+} catch {
+    Write-Host "  ERROR: could not create Enforce task: $($_.Exception.Message)" -ForegroundColor Red
+}
+
+# Task C - the watchdog. Runs from the module directory (the only location that has
+# survived every deletion) and repairs a missing/disabled Enforce task or a wiped
+# install. 5-minute interval: frequent enough that an outage is minutes rather than
+# days, infrequent enough to be invisible.
+$wdArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ModDir\Watchdog.ps1`""
+$wdXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>SessionLimits enforcement tick: accounting, warnings, logoff.</Description>
+    <Description>SessionLimits watchdog: restores enforcement if files or task are removed.</Description>
   </RegistrationInfo>
   <Triggers>
     <TimeTrigger>
       <StartBoundary>2020-01-01T00:00:00</StartBoundary>
       <Enabled>true</Enabled>
       <Repetition>
-        <Interval>PT1M</Interval>
+        <Interval>PT5M</Interval>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </TimeTrigger>
-    <!-- A lone TimeTrigger with a start boundary years in the past is not reliably
-         re-armed after a restart: enforcement twice stopped at a reboot and never
-         resumed. A BootTrigger restarts the 1-minute repetition, once per boot.
-
-         There is deliberately NO LogonTrigger. Its repetition has no duration, so
-         every sign-in started another permanent 1-minute cycle; the cycles stacked
-         and the tick ran several times a minute. MultipleInstancesPolicy=IgnoreNew
-         does not help - a tick lasts about a second, so firings never overlap.
-         Enforce.ps1 is now idempotent per wall-clock minute regardless, but there
-         is no reason to invite the redundant runs. -->
     <BootTrigger>
       <Enabled>true</Enabled>
-      <Delay>PT30S</Delay>
+      <Delay>PT1M</Delay>
       <Repetition>
-        <Interval>PT1M</Interval>
+        <Interval>PT5M</Interval>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
     </BootTrigger>
@@ -225,22 +245,22 @@ $enfXml = @"
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT3M</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
       <Command>$ps</Command>
-      <Arguments>$([System.Security.SecurityElement]::Escape($enfArgs))</Arguments>
+      <Arguments>$([System.Security.SecurityElement]::Escape($wdArgs))</Arguments>
     </Exec>
   </Actions>
 </Task>
 "@
 try {
-    Register-ScheduledTask -TaskName 'Enforce' -TaskPath '\SessionLimits\' -Xml $enfXml -Force -ErrorAction Stop | Out-Null
-    Write-Host '  task SessionLimits\Enforce (SYSTEM, every 1 min)' -ForegroundColor DarkGray
+    Register-ScheduledTask -TaskName 'Watchdog' -TaskPath '\SessionLimits\' -Xml $wdXml -Force -ErrorAction Stop | Out-Null
+    Write-Host '  task SessionLimits\Watchdog (SYSTEM, every 5 min, self-repair)' -ForegroundColor DarkGray
 } catch {
-    Write-Host "  ERROR: could not create Enforce task: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "  ERROR: could not create Watchdog task: $($_.Exception.Message)" -ForegroundColor Red
 }
 
 $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
