@@ -41,6 +41,67 @@ try {
     if (-not $cfg.ContainsKey('exemptAdministrators') -or $cfg.exemptAdministrators) { $adminSids = Get-SLAdminSids }
     $exempt    = @(); if ($cfg.ContainsKey('exemptSids')) { $exempt = @($cfg.exemptSids) }
 
+    <#
+        Day rollover, shared by the pre-pass below and the session loop.
+
+        Returns $true if the clock appears to have moved backwards, in which case the
+        caller must not charge time.
+
+        Reset is keyed on the logical day itself. The old rule - "at least 20h of real
+        UTC since the last reset" - was meant to stop a forward clock jump minting a
+        fresh quota, but it blocked legitimate rollovers: when a reset landed late
+        (00:53 on 2026-11-21, because the machine was off at 04:00) the next boundary
+        was only ~3h later, so every rollover was refused for the rest of the day and
+        rahul never received his allowance.
+
+        Forward jumps are covered elsewhere - changing the clock needs
+        SeSystemtimePrivilege (administrators only) and the timezone is pinned in
+        config, so a standard user cannot manufacture a later day.
+    #>
+    function Update-SLRollover {
+        param([Parameter(Mandatory)][hashtable]$St, [Parameter(Mandatory)][string]$Name)
+
+        foreach ($k in @('lastSeenUtc','lastResetUtc','lastResetDay','lastCountedMinute')) {
+            if (-not $St.ContainsKey($k)) { $St[$k] = '' }
+        }
+
+        # Backward jump -> freeze the ledger. UTC cannot be moved without
+        # SeSystemtimePrivilege, which standard users do not hold.
+        if ($St.lastSeenUtc) {
+            try {
+                $seen = [datetime]::Parse($St.lastSeenUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                if ($utc -lt $seen.AddMinutes(-5)) {
+                    Write-SLLog "Clock moved backwards for '$Name'; holding today's ledger" 'WARN'
+                    return $true
+                }
+            } catch { }
+        }
+
+        if ($St.day -ne $day.Key) {
+            $lastDay = [string]$St.lastResetDay
+            # Day keys are yyyy-MM-dd, so string ordering is chronological ordering.
+            if ([string]::IsNullOrEmpty($lastDay) -or ($day.Key -gt $lastDay)) {
+                $St.day = $day.Key; $St.usedMinutes = 0; $St.warned = @(); $St.bonusMinutes = 0
+                $St.lastResetUtc = $utc.ToString('o')
+                $St.lastResetDay = $day.Key
+                Write-SLLog "New day for '$Name' ($($day.Key)): counter reset to 0"
+            } else {
+                Write-SLLog "Day '$($day.Key)' is not later than last reset day '$lastDay' for '$Name'; not resetting" 'WARN'
+            }
+        }
+        return $false
+    }
+
+    # Pre-pass: roll over EVERY managed user that already has a ledger entry, whether
+    # or not they are signed in. This used to happen only inside the session loop, so a
+    # counter kept yesterday's figure until the user next signed on - on 2026-11-28
+    # Get-SLStatus reported 70/90 all morning and only reset at 15:13 when rahul logged
+    # in. No time was ever mis-charged, but a dashboard that shows stale numbers is the
+    # thing that let five outages go unnoticed, so it has to be right unprompted.
+    foreach ($known in @($state.Keys)) {
+        if ($cfg.users.ContainsKey($known)) { [void](Update-SLRollover -St $state[$known] -Name $known) }
+    }
+
     foreach ($s in (Get-SLSessions)) {
         if ($s.State -ne 'Active') { continue }
 
@@ -66,45 +127,10 @@ try {
                                lastCountedMinute = '' }
         }
         $st = $state[$name]
-        foreach ($k in @('lastSeenUtc','lastResetUtc')) { if (-not $st.ContainsKey($k)) { $st[$k] = '' } }
 
-        # Backward jump -> freeze the ledger. UTC cannot be moved without
-        # SeSystemtimePrivilege, which standard users do not hold.
-        $tampered = $false
-        if ($st.lastSeenUtc) {
-            try {
-                $seen = [datetime]::Parse($st.lastSeenUtc, $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
-                if ($utc -lt $seen.AddMinutes(-5)) { $tampered = $true }
-            } catch { }
-        }
-        if ($tampered) { Write-SLLog "Clock moved backwards for '$name'; holding today's ledger" 'WARN' }
-
-        # Reset once per logical day, keyed on the day itself.
-        #
-        # The previous rule - "at least 20h of real UTC since the last reset" - was meant
-        # to stop a forward clock jump minting a fresh quota, but it blocked legitimate
-        # rollovers. If a reset landed late (00:53 on 2026-11-21, because the machine was
-        # off at 04:00), the next 04:00 boundary was only ~3h later and every rollover was
-        # refused for the rest of the day: rahul never received his fresh allowance and
-        # the log filled with hundreds of refusals.
-        #
-        # Forward jumps are already covered elsewhere: changing the clock needs
-        # SeSystemtimePrivilege (administrators only) and the timezone is pinned in
-        # config, so a standard user cannot manufacture a later day. Backward moves are
-        # caught by the $tampered check above.
-        if ($st.day -ne $day.Key -and -not $tampered) {
-            if (-not $st.ContainsKey('lastResetDay')) { $st['lastResetDay'] = '' }
-            $lastDay = [string]$st.lastResetDay
-            # Day keys are yyyy-MM-dd, so string ordering is chronological ordering.
-            if ([string]::IsNullOrEmpty($lastDay) -or ($day.Key -gt $lastDay)) {
-                $st.day = $day.Key; $st.usedMinutes = 0; $st.warned = @(); $st.bonusMinutes = 0
-                $st.lastResetUtc = $utc.ToString('o')
-                $st.lastResetDay = $day.Key
-                Write-SLLog "New day for '$name' ($($day.Key)): counter reset to 0"
-            } else {
-                Write-SLLog "Day '$($day.Key)' is not later than last reset day '$lastDay' for '$name'; not resetting" 'WARN'
-            }
-        }
+        # Idempotent: the pre-pass above has normally already rolled this user over,
+        # so this call just re-evaluates the tamper flag that accounting needs.
+        $tampered = Update-SLRollover -St $st -Name $name
         $st.lastSeenUtc = $utc.ToString('o')
 
         # --- curfew ---

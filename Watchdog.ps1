@@ -140,11 +140,20 @@ try {
     # backup with an empty one.
     if ($repairs.Count -eq 0 -and (Test-Path $CfgPath)) {
         try {
+            # Compare FILE HASHES and copy bytes verbatim.
+            #
+            # The first version read with Get-Content -Raw and wrote with Set-Content.
+            # Set-Content re-encodes (BOM, line endings), so the next read never matched
+            # what had just been written - the backup was rewritten and logged on every
+            # single run, burying real repair entries in noise. A watchdog log you have
+            # to filter is a broken alarm.
             $live = Get-Content $CfgPath -Raw -Encoding UTF8
             if ($live -match '"users"\s*:\s*\{\s*"') {     # has at least one managed user
-                $prev = if (Test-Path $CfgBackup) { Get-Content $CfgBackup -Raw -Encoding UTF8 } else { '' }
-                if ($live -ne $prev) {
-                    Set-Content -Path $CfgBackup -Value $live -Encoding UTF8
+                $liveHash = (Get-FileHash -Path $CfgPath -Algorithm SHA256).Hash
+                $prevHash = ''
+                if (Test-Path $CfgBackup) { $prevHash = (Get-FileHash -Path $CfgBackup -Algorithm SHA256).Hash }
+                if ($liveHash -ne $prevHash) {
+                    Copy-Item -Path $CfgPath -Destination $CfgBackup -Force   # byte-for-byte
                     WLog 'config backup updated'
                 }
             }
