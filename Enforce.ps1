@@ -210,5 +210,9 @@ try {
     Set-SLState $state
 } catch {
     Write-SLLog "Unhandled: $($_.Exception.Message)" 'ERROR'
+    # Exit NON-ZERO so Task Scheduler records a failure. Exiting 0 on an unhandled
+    # error made 32 days of total breakage look like 32 days of clean runs
+    # (LastTaskResult 0x0), which is how the 2026-11-28 corruption went unnoticed.
+    exit 1
 }
 exit 0

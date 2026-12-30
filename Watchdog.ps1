@@ -129,7 +129,20 @@ try {
         } else {
             $age = [int]((Get-Date) - (Get-Item $StatePath).LastWriteTime).TotalSeconds
             if ($age -gt $StaleSeconds) {
-                $repairs += "ledger stale by ${age}s"
+                # A stale ledger that Enforce cannot parse will never un-stale itself:
+                # restarting the task just reproduces the exception. On 2026-11-28 a
+                # NUL-filled state.json put this branch into a 32-day loop, logging
+                # "REPAIRED" 1,245 times while repairing nothing. Check readability and
+                # quarantine the file, so the next tick starts from a clean ledger.
+                $parseable = $false
+                try { [void]((Get-Content $StatePath -Raw -Encoding UTF8) | ConvertFrom-Json); $parseable = $true } catch { }
+                if (-not $parseable) {
+                    $bad = "$StatePath.corrupt-$(Get-Date -Format 'yyyyMMddHHmmss')"
+                    try { Move-Item -Path $StatePath -Destination $bad -Force; $repairs += "ledger CORRUPT, quarantined to $bad" }
+                    catch { $repairs += 'ledger corrupt and could not be quarantined' }
+                } else {
+                    $repairs += "ledger stale by ${age}s"
+                }
                 try { Start-ScheduledTask -TaskName 'Enforce' -TaskPath '\SessionLimits\' -ErrorAction Stop } catch { }
             }
         }
@@ -160,7 +173,32 @@ try {
         } catch { }
     }
 
-    if ($repairs.Count -gt 0) { WLog ("REPAIRED: " + ($repairs -join '; ')) 'WARN' }
+    # Rate-limit identical consecutive repairs. A repair that keeps recurring is a
+    # repair that is NOT working, and logging it every few minutes buries everything
+    # else - this log produced 1,245 near-identical lines in December. Log the first
+    # occurrence, then every 60th (roughly every 2-3 hours) with the running count, so
+    # persistence is still visible without drowning real events.
+    if ($repairs.Count -gt 0) {
+        $sig      = $repairs -join '; '
+        $sigNorm  = [regex]::Replace($sig, '\d+', '#')   # ignore the changing numbers
+        $counter  = Join-Path $ModDir 'repair-streak.txt'
+        $prevSig  = ''; $prevNum = 0
+        if (Test-Path $counter) {
+            $parts = (Get-Content $counter -Raw -ErrorAction SilentlyContinue) -split '\|', 2
+            if ($parts.Count -eq 2) { $prevNum = [int]$parts[0]; $prevSig = $parts[1] }
+        }
+        if ($sigNorm -eq $prevSig) {
+            $n = $prevNum + 1
+            Set-Content -Path $counter -Value "$n|$sigNorm" -Encoding UTF8
+            if ($n % 60 -eq 0) { WLog "STILL FAILING (x$n): $sig" 'ERROR' }
+        } else {
+            Set-Content -Path $counter -Value "1|$sigNorm" -Encoding UTF8
+            WLog ("REPAIRED: " + $sig) 'WARN'
+        }
+    } elseif (Test-Path (Join-Path $ModDir 'repair-streak.txt')) {
+        Remove-Item (Join-Path $ModDir 'repair-streak.txt') -Force -ErrorAction SilentlyContinue
+        WLog 'healthy again; repair streak cleared'
+    }
 } catch {
     WLog "unhandled: $($_.Exception.Message)" 'ERROR'
 }

@@ -69,8 +69,30 @@ function Get-SLConfig {
 }
 function Set-SLConfig { param($Config) Write-SLJson -Path $script:ConfigPath -Data $Config }
 
+<#
+    The ledger is a COUNTER, not policy, so a corrupt one must cost at most a day's
+    accounting - never enforcement itself.
+
+    On 2026-11-28 an unclean shutdown left state.json as 470 bytes of NUL. Every
+    subsequent tick threw "Invalid JSON primitive: ." in ConvertFrom-Json, hit the
+    outer catch, and exited 0 - so Task Scheduler recorded success. Enforcement was
+    dead for 32 days while the watchdog logged 1,245 "successful" repairs. No curfew,
+    no quota, nothing, because one file was unreadable.
+
+    Now: quarantine the bad file and start fresh. Losing today's count is vastly
+    preferable to losing enforcement.
+#>
 function Get-SLState {
-    $s = Read-SLJson -Path $script:StatePath
+    $s = $null
+    try {
+        $s = Read-SLJson -Path $script:StatePath
+    } catch {
+        $stamp = Get-Date -Format 'yyyyMMddHHmmss'
+        $bad   = "$script:StatePath.corrupt-$stamp"
+        try { Move-Item -Path $script:StatePath -Destination $bad -Force } catch { }
+        Write-SLLog "Ledger unreadable ($($_.Exception.Message)); quarantined to $bad, starting fresh" 'ERROR'
+        $s = $null
+    }
     if ($null -eq $s) { $s = @{} }
     return $s
 }
