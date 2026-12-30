@@ -162,6 +162,93 @@ function Get-SLSessions {
     return $out
 }
 
+# --- health -----------------------------------------------------------------
+
+<#
+    One definition of "is enforcement actually working", shared by the watchdog, the
+    logon alert and Get-SLStatus. Returns an array of problem descriptions; empty
+    means healthy.
+
+    Every past outage would have been caught by one of these checks. What was missing
+    was never detection - it was anyone looking.
+#>
+function Test-SLHealth {
+    param([int]$StaleSeconds = 300)
+    $problems = @()
+
+    # 1. the code
+    if (-not (Test-Path (Join-Path $script:DataDir 'bin\Enforce.ps1'))) {
+        $problems += 'Enforce.ps1 is missing from the install directory'
+    }
+
+    # 2. the ledger - written every tick, so its age is the liveness signal
+    if (-not (Test-Path $script:StatePath)) {
+        $problems += 'ledger (state.json) does not exist - the engine has never run'
+    } else {
+        $age = [int]((Get-Date) - (Get-Item $script:StatePath).LastWriteTime).TotalSeconds
+        if ($age -gt $StaleSeconds) {
+            $h = [Math]::Floor($age / 3600); $m = [Math]::Floor(($age % 3600) / 60)
+            $problems += "engine has not ticked for $(if ($h) { "${h}h ${m}m" } else { "${m}m" })"
+        }
+        # A ledger that will not parse is the 2026-11-28 failure: recoverable, but it
+        # used to kill every tick for 32 days.
+        try { [void]((Get-Content $script:StatePath -Raw -Encoding UTF8) | ConvertFrom-Json) }
+        catch { $problems += 'ledger is corrupt and cannot be parsed' }
+    }
+
+    # 3. the task
+    #
+    # An UNELEVATED session cannot enumerate \SessionLimits\ at all, so a null result
+    # there proves nothing - treating it as "missing" would make the logon alert fire
+    # every single sign-in, and an alert that cries wolf is as useless as none. Ledger
+    # staleness above catches a genuinely missing task within minutes anyway, and it is
+    # readable unelevated thanks to the admin ACE.
+    $wid      = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $elevated = (New-Object Security.Principal.WindowsPrincipal $wid).IsInRole(
+                    [Security.Principal.WindowsBuiltInRole]::Administrator)
+
+    $t = Get-ScheduledTask -TaskName 'Enforce' -TaskPath '\SessionLimits\' -ErrorAction SilentlyContinue
+    if (-not $t) {
+        if ($elevated) { $problems += 'the Enforce scheduled task is missing' }
+    } else {
+        if ($t.State -eq 'Disabled') { $problems += 'the Enforce scheduled task is DISABLED' }
+        $i = Get-ScheduledTaskInfo -TaskName 'Enforce' -TaskPath '\SessionLimits\' -ErrorAction SilentlyContinue
+        # 0x41303 = has not run yet (normal just after registration); 0 = success.
+        if ($i -and $i.LastTaskResult -ne 0 -and $i.LastTaskResult -ne 267011) {
+            $problems += ('the last Enforce run failed (0x{0:X8})' -f $i.LastTaskResult)
+        }
+    }
+
+    # 4. policy - an engine that manages nobody looks alive and enforces nothing
+    try {
+        $cfg = Get-SLConfig
+        $managed = @($cfg.users.Keys | Where-Object { -not ($cfg.users[$_].ContainsKey('enabled')) -or $cfg.users[$_].enabled })
+        if ($managed.Count -eq 0) { $problems += 'no users are being enforced (config has none enabled)' }
+    } catch { $problems += "config unreadable: $($_.Exception.Message)" }
+
+    return $problems
+}
+
+<#
+    Write to the Windows Application event log under source 'SessionLimits', so a
+    failure leaves a durable record OUTSIDE this tool's own log - which has itself
+    been deleted twice. Install.ps1 registers the source; without it this is a no-op
+    rather than an error.
+#>
+function Write-SLEvent {
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('Information','Warning','Error')][string]$EntryType = 'Warning',
+        [int]$EventId = 9001
+    )
+    try {
+        if ([System.Diagnostics.EventLog]::SourceExists('SessionLimits')) {
+            Write-EventLog -LogName Application -Source 'SessionLimits' `
+                           -EntryType $EntryType -EventId $EventId -Message $Message -ErrorAction Stop
+        }
+    } catch { }
+}
+
 # --- scheduled task definition -------------------------------------------
 
 <#
@@ -309,4 +396,4 @@ function Get-SLCurfewRemaining {
 Export-ModuleMember -Function Get-SLPaths, Write-SLLog, ConvertTo-SLHashtable, Read-SLJson,
     Write-SLJson, Get-SLConfig, Set-SLConfig, Get-SLState, Set-SLState, Resolve-SLSid,
     Get-SLAdminSids, ConvertFrom-SLIdle, Get-SLSessions, Get-SLLogicalDay, Get-SLCurfewRemaining,
-    Get-SLNow, Get-SLEnforceTaskXml
+    Get-SLNow, Get-SLEnforceTaskXml, Test-SLHealth, Write-SLEvent

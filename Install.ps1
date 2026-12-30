@@ -95,7 +95,7 @@ Write-Host "`nInstalling SessionLimits..." -ForegroundColor Cyan
 foreach ($d in @($InstallDir, $DataDir, $PublicDir)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
-foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd','New-SLShortcut.ps1')) {
+foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1','Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd','New-SLShortcut.ps1','Alert.ps1')) {
     Copy-Item (Join-Path $Src $f) -Destination $InstallDir -Force
 }
 Write-Host "  code -> $InstallDir" -ForegroundColor DarkGray
@@ -118,10 +118,21 @@ $PayloadDir = Join-Path $ModDir 'payload'
 if (-not (Test-Path $PayloadDir)) { New-Item -ItemType Directory -Path $PayloadDir -Force | Out-Null }
 foreach ($f in @('SessionLimits.Core.psm1','SessionLimits.Admin.psm1','SessionLimits.psd1',
                  'Enforce.ps1','Notify.ps1','MyTime.ps1','sl.cmd','New-SLShortcut.ps1',
-                 'config.default.json')) {
+                 'Alert.ps1','config.default.json')) {
     Copy-Item (Join-Path $Src $f) -Destination $PayloadDir -Force
 }
 Write-Host "  watchdog + payload -> $ModDir" -ForegroundColor DarkGray
+
+# Event-log source, so a failure is recorded OUTSIDE this tool's own log - which has
+# itself been deleted twice. Registering a source needs admin, hence doing it here.
+try {
+    if (-not [System.Diagnostics.EventLog]::SourceExists('SessionLimits')) {
+        New-EventLog -LogName Application -Source 'SessionLimits' -ErrorAction Stop
+        Write-Host '  event log source "SessionLimits" registered' -ForegroundColor DarkGray
+    } else {
+        Write-Host '  event log source already registered' -ForegroundColor DarkGray
+    }
+} catch { Write-Host "  could not register event source: $($_.Exception.Message)" -ForegroundColor Yellow }
 
 # Put sl.cmd on PATH so `sl <command>` works from any shell, including cmd.exe.
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -261,6 +272,27 @@ try {
     Write-Host '  task SessionLimits\Watchdog (SYSTEM, every 5 min, self-repair)' -ForegroundColor DarkGray
 } catch {
     Write-Host "  ERROR: could not create Watchdog task: $($_.Exception.Message)" -ForegroundColor Red
+}
+
+# Task D - the alert. Runs AT SIGN-IN as the administrator and shows a dialog only if
+# enforcement is broken. This is the missing link in every outage so far: the system
+# always knew, but nothing told a human. Runs in the admin's own session because a
+# SYSTEM task in session 0 has no desktop to show a dialog on.
+$alertArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\Alert.ps1`""
+try {
+    $aAct  = New-ScheduledTaskAction -Execute $ps -Argument $alertArgs
+    $aPrin = New-ScheduledTaskPrincipal -UserId "$($env:USERDOMAIN)\$($env:USERNAME)" -LogonType Interactive
+    $aSet  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                 -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+    # Delayed so it runs after the desktop and the engine have settled, otherwise a
+    # cold boot reports a stale ledger that is about to be written anyway.
+    $aTrg  = New-ScheduledTaskTrigger -AtLogOn -User "$($env:USERDOMAIN)\$($env:USERNAME)"
+    $aTrg.Delay = 'PT3M'
+    Register-ScheduledTask -TaskName 'Alert' -TaskPath '\SessionLimits\' `
+        -Action $aAct -Principal $aPrin -Settings $aSet -Trigger $aTrg -Force -ErrorAction Stop | Out-Null
+    Write-Host "  task SessionLimits\Alert (at $($env:USERNAME) sign-in, 3 min delay)" -ForegroundColor DarkGray
+} catch {
+    Write-Host "  ERROR: could not create Alert task: $($_.Exception.Message)" -ForegroundColor Red
 }
 
 $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json

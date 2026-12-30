@@ -71,6 +71,12 @@ function Repair-SLAcl {
 
 $repairs = @()
 
+# Import Core early, preferring the installed copy but falling back to the payload,
+# so escalation helpers are available even when bin/ has been wiped.
+foreach ($c in @((Join-Path $BinDir 'SessionLimits.Core.psm1'), (Join-Path $Payload 'SessionLimits.Core.psm1'))) {
+    if (Test-Path $c) { Import-Module $c -Force -ErrorAction SilentlyContinue; break }
+}
+
 try {
     if (-not (Test-Path $Payload)) { WLog "payload missing at $Payload - cannot repair" 'ERROR'; exit 1 }
 
@@ -190,7 +196,26 @@ try {
         if ($sigNorm -eq $prevSig) {
             $n = $prevNum + 1
             Set-Content -Path $counter -Value "$n|$sigNorm" -Encoding UTF8
-            if ($n % 60 -eq 0) { WLog "STILL FAILING (x$n): $sig" 'ERROR' }
+            if ($n % 60 -eq 0) {
+                WLog "STILL FAILING (x$n): $sig" 'ERROR'
+                # A repair that keeps recurring is not working, and the watchdog cannot
+                # fix it alone. Escalate OUT of this log: to the Windows event log, and
+                # to any signed-in administrator. Silent self-repair is how a 32-day
+                # outage went unnoticed.
+                try { Write-SLEvent -Message "SessionLimits self-repair is not working (x$n): $sig" -EntryType Error -EventId 9002 } catch { }
+                try {
+                    $admins = @(Get-SLAdminSids)
+                    foreach ($s in (Get-SLSessions)) {
+                        if ($s.State -ne 'Active') { continue }
+                        $sid = Resolve-SLSid $s.UserName
+                        if ($sid -and ($admins -contains $sid)) {
+                            Start-Process -FilePath 'msg.exe' -WindowStyle Hidden -ErrorAction SilentlyContinue `
+                                -ArgumentList @($s.UserName, '/TIME:120',
+                                    "SessionLimits: enforcement is BROKEN and self-repair is failing. $sig")
+                        }
+                    }
+                } catch { }
+            }
         } else {
             Set-Content -Path $counter -Value "1|$sigNorm" -Encoding UTF8
             WLog ("REPAIRED: " + $sig) 'WARN'
